@@ -1,6 +1,6 @@
 {
-  "version": "1.2.26",
-  "url": "https://github.com/zhenkotone/stellasora_gacha/releases/download/v1.2.26/StellaSoraGachaTool-Portable-1.2.26.zip",
-  "sha256": "e67f5f757d8b07bc4a88071894004ccf6c376dc7f8bd35ef61c766ed3b7f0d29",
-  "notes": "适配日服和台服。"
+  "version": "1.2.27",
+  "url": "https://github.com/zhenkotone/stellasora_gacha/releases/download/v1.2.27/StellaSoraGachaTool-Portable-1.2.27.zip",
+  "sha256": "479789ff61ef50dbe54dcc10500a57578bd742a784c75b4f1136b3f7b666b375",
+  "notes": "新增角色、秘纹和普通限时卡池资源后台更新；补齐新角色、复刻与历史卡池。"
 }
