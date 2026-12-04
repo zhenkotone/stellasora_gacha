@@ -4,164 +4,209 @@ import hashlib
 import io
 import json
 import os
+import re
 import tempfile
-import time
-import zipfile
-from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urljoin
 from urllib.request import Request, urlopen
 
+from PIL import Image
 
-UPDATE_SOURCE = os.environ.get("STELLASORA_UPDATE_SOURCE", "gitee").lower()
+from .app_updater import UPDATE_SOURCE
+
+
+MANIFEST_NAME = "gacha_resources.json"
 RESOURCE_MANIFEST_URLS = {
-    "github": "https://raw.githubusercontent.com/zhenkotone/stellasora_gacha/main/resource_manifest_github.json",
-    "gitee": "https://gitee.com/zhen-z/stellasora_gacha/raw/master/resource_manifest_gitee.json",
+    "github": f"https://raw.githubusercontent.com/zhenkotone/stellasora_gacha/main/assets/{MANIFEST_NAME}",
+    "gitee": f"https://gitee.com/zhen-z/stellasora_gacha/raw/master/assets/{MANIFEST_NAME}",
 }
-STELLABASE_API = "https://stella.ennead.cc/api/stella"
-STELLABASE_ASSET_API = "https://stella.ennead.cc/api/asset"
 DEFAULT_MANIFEST_URL = RESOURCE_MANIFEST_URLS.get(UPDATE_SOURCE, RESOURCE_MANIFEST_URLS["gitee"])
-ProgressCallback = Callable[[str], None]
+ASSET_FOLDERS = {"traveler": "travelers", "disc": "discs"}
+MAX_MANIFEST_BYTES = 512 * 1024
+MAX_IMAGE_BYTES = 4 * 1024 * 1024
 
 
-def _read_url(url: str, progress: ProgressCallback | None = None) -> bytes:
-    request = Request(url, headers={"User-Agent": "StellaSoraToolkit/1.0"})
-    last_error: OSError | None = None
-    for attempt in range(2):
-        try:
-            with urlopen(request, timeout=15) as response:
-                return response.read()
-        except OSError as error:
-            last_error = error
-            if attempt == 0:
-                if progress:
-                    progress("资源连接超时，正在重试")
-                time.sleep(1)
-    raise OSError(f"resource download failed: {url}") from last_error
+@dataclass(frozen=True)
+class ResourceItem:
+    kind: str
+    name: str
+    rarity: int
+    sha256: str | None
+
+    def asset_path(self, item_id: int) -> str:
+        return f"{ASSET_FOLDERS[self.kind]}/{item_id}.png"
 
 
-def _scrape_stellabase_items(progress: ProgressCallback | None = None) -> list[dict]:
-    """Read current five-star portraits from StellaBase's public JSON API."""
-    discovered: list[dict] = []
-    for endpoint, kind, folder, rarity_key in (
-        ("characters?lang=CN", "traveler", "travelers", "grade"),
-        ("discs?lang=CN", "disc", "discs", "star"),
-    ):
-        try:
-            payload = json.loads(_read_url(f"{STELLABASE_API}/{endpoint}", progress).decode("utf-8"))
-        except (OSError, ValueError):
-            continue
-        if not isinstance(payload, list):
-            continue
-        for entry in payload:
-            if not isinstance(entry, dict):
-                continue
-            try:
-                item_id = int(entry["id"])
-                rarity = int(entry.get(rarity_key, 0))
-            except (KeyError, TypeError, ValueError):
-                continue
-            image_path = str(entry.get("icon") or "")
-            if rarity < 5 or not image_path.startswith("/stella/assets/"):
-                continue
-            discovered.append(
-                {
-                    "id": item_id,
-                    "kind": kind,
-                    "name": str(entry.get("name") or f"{kind} #{item_id}"),
-                    "rarity": rarity,
-                    "path": f"{folder}/{item_id}.png",
-                    "source_url": f"{STELLABASE_ASSET_API}{image_path}",
-                }
-            )
-    return discovered
+@dataclass(frozen=True)
+class Banner:
+    name: str
+    starts_at: datetime
+    ends_at: datetime
+    up_ids: tuple[int, ...]
+
+
+@dataclass(frozen=True)
+class ResourcePack:
+    revision: int
+    items: dict[int, ResourceItem]
+    banners: dict[int, Banner]
+
+
+EMPTY_PACK = ResourcePack(0, {}, {})
+
+
+def _int(value: object, low: int, high: int) -> int:
+    if type(value) is not int or not low <= value <= high:
+        raise ValueError("invalid resource number")
+    return value
+
+
+def _name(value: object) -> str:
+    if not isinstance(value, str) or not value.strip() or len(value) > 120 or not value.isprintable():
+        raise ValueError("invalid resource name")
+    return value
+
+
+def parse_pack(data: bytes) -> ResourcePack:
+    if len(data) > MAX_MANIFEST_BYTES:
+        raise ValueError("resource manifest too large")
+    payload = json.loads(data)
+    if not isinstance(payload, dict) or type(payload.get("schema")) is not int or payload["schema"] != 1:
+        raise ValueError("unsupported resource schema")
+    items: dict[int, ResourceItem] = {}
+    banners: dict[int, Banner] = {}
+    revision = _int(payload.get("revision"), 1, 2_147_483_647)
+    if not isinstance(payload.get("items"), list) or not payload["items"] or not isinstance(payload.get("banners"), list):
+        raise ValueError("invalid resource lists")
+    for row in payload["items"]:
+        if not isinstance(row, dict):
+            raise ValueError("invalid resource item")
+        item_id = _int(row.get("id"), 1, 999_999)
+        kind = row.get("kind")
+        digest = row.get("sha256")
+        if item_id in items or not isinstance(kind, str) or kind not in ASSET_FOLDERS:
+            raise ValueError("invalid resource item type or duplicate ID")
+        if digest is not None and (not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)):
+            raise ValueError("invalid resource checksum")
+        items[item_id] = ResourceItem(kind, _name(row.get("name")), _int(row.get("rarity"), 1, 5), digest)
+    for row in payload["banners"]:
+        if not isinstance(row, dict) or not isinstance(row.get("up_ids"), list):
+            raise ValueError("invalid banner")
+        gid = _int(row.get("id"), 10_000, 29_999)
+        start = datetime.fromisoformat(_name(row.get("start")))
+        end = datetime.fromisoformat(_name(row.get("end")))
+        up_ids = tuple(_int(value, 1, 999_999) for value in row["up_ids"])
+        kind = "traveler" if gid < 20_000 else "disc"
+        if gid in banners or start.utcoffset() is None or end.utcoffset() is None or start >= end:
+            raise ValueError("invalid banner period or duplicate ID")
+        if len(set(up_ids)) != len(up_ids) or any(
+            uid not in items or items[uid].kind != kind or items[uid].rarity != 5 for uid in up_ids
+        ):
+            raise ValueError(f"invalid banner UP IDs: {gid}")
+        banners[gid] = Banner(_name(row.get("name")), start, end, up_ids)
+    return ResourcePack(revision, items, banners)
 
 
 def _safe_asset_path(root: Path, relative_path: str) -> Path:
     path = Path(relative_path)
     if path.is_absolute() or ".." in path.parts or path.suffix.lower() != ".png":
         raise ValueError(f"invalid resource path: {relative_path}")
-    resolved = (root / path).resolve()
-    if root.resolve() not in resolved.parents:
+    if root.resolve() not in (root / path).resolve().parents:
         raise ValueError(f"resource path escapes asset directory: {relative_path}")
-    return resolved
+    return root / path
 
 
-def update_resources(
-    manifest_url: str,
-    asset_root: Path,
-    progress: ProgressCallback | None = None,
-) -> tuple[list[dict], int]:
-    if progress:
-        progress("正在下载资源清单")
-    manifest = json.loads(_read_url(manifest_url, progress).decode("utf-8"))
-    if not isinstance(manifest, dict) or not isinstance(manifest.get("items"), list):
-        raise ValueError("resource manifest format is invalid")
-    base_url = urljoin(manifest_url, str(manifest.get("base_url", "./")))
-    if urlparse(base_url).scheme not in {"http", "https"}:
-        raise ValueError("resource manifest base URL is invalid")
+def image_hash(data: bytes) -> str:
+    if len(data) > MAX_IMAGE_BYTES:
+        raise ValueError("resource image too large")
+    with Image.open(io.BytesIO(data), formats=["PNG"]) as image:
+        if not 1 <= min(image.size) <= max(image.size) <= 2048:
+            raise ValueError("invalid resource image size")
+        image.verify()
+    return hashlib.sha256(data).hexdigest()
 
-    asset_root.mkdir(parents=True, exist_ok=True)
-    items = [item for item in manifest["items"] if isinstance(item, dict)]
-    scraped_items = _scrape_stellabase_items(progress)
-    by_id: dict[tuple[str, int], dict] = {}
-    for item in items:
-        try:
-            by_id[(str(item.get("kind")), int(item["id"]))] = item
-        except (KeyError, TypeError, ValueError):
-            continue
-    for item in scraped_items:
-        key = (str(item["kind"]), int(item["id"]))
-        if key not in by_id:
-            items.append(item)
-            by_id[key] = item
-        else:
-            by_id[key].update({"name": item["name"]})
-    pending: list[tuple[dict, str, Path, str]] = []
-    for item in items:
-        relative_path = str(item.get("path", ""))
-        target = _safe_asset_path(asset_root, relative_path)
-        expected_hash = str(item.get("sha256", "")).lower()
-        if target.exists() and expected_hash:
-            digest = hashlib.sha256(target.read_bytes()).hexdigest()
-            if digest == expected_hash:
-                continue
-        pending.append((item, relative_path, target, expected_hash))
-    if not pending:
-        if progress:
-            progress("角色资源已是最新")
-        return items, 0
 
-    if progress:
-        progress(f"正在下载角色资源包（{len(pending)} 个待更新）")
-    archive_url = manifest.get("archive_url")
-    archive_data: zipfile.ZipFile | None = None
-    if archive_url:
-        payload = _read_url(str(archive_url), progress)
-        expected_archive_hash = str(manifest.get("archive_sha256", "")).lower()
-        if expected_archive_hash and hashlib.sha256(payload).hexdigest().lower() != expected_archive_hash:
-            raise ValueError("resource archive checksum mismatch")
-        archive_data = zipfile.ZipFile(io.BytesIO(payload))
-    if progress:
-        progress("正在校验并写入角色资源")
+def _atomic_write(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(dir=path.parent, suffix=".part")
+    temp = Path(name)
     try:
-        for _item, relative_path, target, expected_hash in pending:
-            source_url = str(_item.get("source_url") or "")
-            payload = archive_data.read(relative_path) if archive_data and not source_url else _read_url(
-                source_url or urljoin(base_url, relative_path), progress
-            )
-            if expected_hash and hashlib.sha256(payload).hexdigest().lower() != expected_hash:
-                raise ValueError(f"resource checksum mismatch: {relative_path}")
-            target.parent.mkdir(parents=True, exist_ok=True)
-            fd, temp_name = tempfile.mkstemp(prefix="stella-resource-", suffix=".tmp", dir=target.parent)
-            try:
-                with os.fdopen(fd, "wb") as temp_file:
-                    temp_file.write(payload)
-                os.replace(temp_name, target)
-            finally:
-                if os.path.exists(temp_name):
-                    os.unlink(temp_name)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+        os.replace(temp, path)
     finally:
-        if archive_data:
-            archive_data.close()
-    return items, len(pending)
+        temp.unlink(missing_ok=True)
+
+
+def _read_url(url: str, limit: int) -> bytes:
+    request = Request(url, headers={"User-Agent": "StellaSoraToolkit/1.0"})
+    with urlopen(request, timeout=8) as response:
+        data = response.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError("resource download too large")
+    return data
+
+
+def _manifest(path: Path) -> ResourcePack:
+    try:
+        with path.open("rb") as handle:
+            return parse_pack(handle.read(MAX_MANIFEST_BYTES + 1))
+    except (OSError, ValueError):
+        return EMPTY_PACK
+
+
+class ResourceStore:
+    def __init__(self, bundled: Path, cache: Path):
+        self.bundled = bundled
+        self.cache = cache
+        self.cache_manifest = cache / MANIFEST_NAME
+
+    def load(self) -> ResourcePack:
+        bundled = _manifest(self.bundled / MANIFEST_NAME)
+        cached = _manifest(self.cache_manifest)
+        return cached if cached.revision > bundled.revision else bundled
+
+    def avatar_path(self, pack: ResourcePack, item_id: int, kind: str) -> Path | None:
+        item = pack.items.get(item_id)
+        if item is None or item.kind != kind or item.sha256 is None:
+            return None
+        name = self.cache / f"{item.sha256}.png"
+        return name if name.is_file() else self.bundled / item.asset_path(item_id)
+
+    def sync(self, url: str = DEFAULT_MANIFEST_URL) -> ResourcePack | None:
+        data = _read_url(url, MAX_MANIFEST_BYTES)
+        pack = parse_pack(data)
+        active = self.load()
+        if pack.revision < active.revision or (pack.revision == active.revision and pack != active):
+            return None
+
+        def ensure_image(entry: tuple[int, ResourceItem]) -> bool:
+            item_id, item = entry
+            if item.sha256 is None:
+                return False
+            relative = item.asset_path(item_id)
+            target = self.cache / f"{item.sha256}.png"
+            target_exists = target.is_file()
+            for existing in (target, self.bundled / relative):
+                if existing.is_file():
+                    with existing.open("rb") as handle:
+                        cached_bytes = handle.read(MAX_IMAGE_BYTES + 1)
+                    if hashlib.sha256(cached_bytes).hexdigest() == item.sha256:
+                        if existing != target and target_exists:
+                            _atomic_write(target, cached_bytes)
+                            return True
+                        return False
+            image = _read_url(urljoin(url, relative), MAX_IMAGE_BYTES)
+            if image_hash(image) != item.sha256:
+                raise ValueError(f"resource checksum mismatch: {relative}")
+            _atomic_write(target, image)
+            return True
+
+        changed = sum(ensure_image(entry) for entry in pack.items.items())
+        latest = self.load()
+        if pack.revision > latest.revision:
+            _atomic_write(self.cache_manifest, data)
+            return pack
+        return pack if changed and pack == latest else None

@@ -4,8 +4,9 @@ from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
 from collections.abc import Mapping, Sequence
 
-from .catalog import FIVE_STAR_TRAVELERS, TRAVELER_NAMES
+from .catalog import FIVE_STAR_TRAVELERS, TRAVELER_NAMES, gacha_item_name
 from .gacha_stats import FiveStarPull
+from .resource_manager import Banner
 
 
 SPARK_PULLS = 120
@@ -32,6 +33,7 @@ def _normalize_name(name: str) -> str:
 def build_spark_rewards(
     groups: Sequence[dict],
     banner_info: Mapping[int, tuple[str, str, str, str]],
+    resource_banners: Mapping[int, Banner] | None = None,
 ) -> dict[int, SparkReward]:
     names = {_normalize_name(name): item_id for item_id, name in TRAVELER_NAMES.items() if item_id in FIVE_STAR_TRAVELERS}
     periods: dict[int, tuple[int, int, int, str]] = {}
@@ -43,6 +45,19 @@ def build_spark_rewards(
         start_time = int(datetime.combine(date.fromisoformat(start), time.min, CN_TIMEZONE).timestamp())
         end_time = int(datetime.combine(date.fromisoformat(end) + timedelta(days=1), time.min, CN_TIMEZONE).timestamp())
         periods[gid] = (start_time, end_time, item_id, name)
+    for gid, banner in (resource_banners or {}).items():
+        if not 10000 <= gid < 20000:
+            continue
+        if len(banner.up_ids) != 1:
+            periods.pop(gid, None)
+            continue
+        item_id = banner.up_ids[0]
+        periods[gid] = (
+            int(banner.starts_at.timestamp()),
+            int(banner.ends_at.timestamp()) + 1,
+            item_id,
+            gacha_item_name(item_id),
+        )
 
     totals: dict[int, int] = {}
     last_times: dict[int, int] = {}

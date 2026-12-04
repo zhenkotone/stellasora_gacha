@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import os
 import queue
 import shutil
 import subprocess
 import sys
 import threading
+import time
 import tkinter as tk
 from datetime import datetime
 from pathlib import Path
@@ -26,13 +28,17 @@ from .app_updater import (
     launch_update_installer,
 )
 from .catalog import (
+    DISC_NAMES,
+    TRAVELER_NAMES,
     format_random_attr,
     gacha_item_name,
     gem_type_name,
     is_five_star_item,
     table_values,
     traveler_name,
+    use_resource_items,
 )
+from .resource_manager import EMPTY_PACK, ResourcePack, ResourceStore
 from .service import LEGACY_ARCHIVE_FILENAME, Snapshot, archive_path_for_uid, extract_snapshot, load_latest_snapshot
 from .account_guard import AccountSafetyError
 from .upload import mark_upload_success, upload_archive
@@ -64,7 +70,7 @@ HEADER = "#607d98"
 POOL_COLORS = ("#7776aa", "#4d9ba0", "#5d82a9", "#8e6d9c", "#a0804e")
 FIVE_STAR_AVATAR_SIZE = 70
 FIVE_STAR_TILE_IMAGE_SIZE = 78
-APP_VERSION = "1.2.26"
+APP_VERSION = "1.2.27"
 GACHA_CATEGORY_ORDER = (
     CATEGORY_TRAVELER_LIMITED,
     CATEGORY_DISC_LIMITED,
@@ -207,6 +213,8 @@ class GameProcessDialog(simpledialog.Dialog):
 
 
 class StellaSoraApp:
+    resource_pack = EMPTY_PACK
+
     def __init__(self, root: tk.Tk, output_dir: Path):
         self.root = root
         self.output_dir = output_dir
@@ -223,6 +231,13 @@ class StellaSoraApp:
         self.busy = False
         self.uploading = False
         self.update_checking = False
+        bundled_assets = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent.parent)) / "assets"
+        self.resource_store = ResourceStore(bundled_assets, output_dir / "gacha-resource-cache")
+        self.resource_pack = self.resource_store.load()
+        use_resource_items(self.resource_pack.items)
+        self._resource_checking = False
+        self._last_resource_check: float | None = None
+        self._last_unknown_resources = frozenset()
 
         self.root.title("星塔旅人数据工具")
         self._set_window_icon()
@@ -233,6 +248,7 @@ class StellaSoraApp:
         self._build_ui()
         self.root.after(100, self._poll_events)
         self._load_latest()
+        self.root.after(800, self._check_resources)
         if getattr(sys, "frozen", False):
             self.root.after(1600, lambda: self.check_app_update(silent=True))
 
@@ -563,10 +579,16 @@ class StellaSoraApp:
             for category in GACHA_CATEGORY_ORDER
         }
         pity_stats_by_category = {
-            category: build_category_stat(semantic_categories.get(category, []), is_up=self._is_up_item)
+            category: build_category_stat(
+                semantic_categories.get(category, []),
+                is_up=lambda gid, item: self._is_up_item(gid, item, self.resource_pack),
+            )
             for category in GACHA_CATEGORY_ORDER
         }
-        spark_rewards = build_spark_rewards(semantic_categories.get(CATEGORY_TRAVELER_LIMITED, []), OFFICIAL_LIMITED_POOL_INFO)
+        spark_rewards = build_spark_rewards(
+            semantic_categories.get(CATEGORY_TRAVELER_LIMITED, []),
+            OFFICIAL_LIMITED_POOL_INFO, self.resource_pack.banners,
+        )
         total_five = sum(len(stat.five_stars) for stat in stats_by_category.values() if stat is not None)
         self._build_home_summary(pity_stats_by_category, recent_stats=stats_by_category)
 
@@ -804,7 +826,7 @@ class StellaSoraApp:
         self._pool_metric(summary, str(pool.total_pulls), "总抽数")
         self._pool_metric(summary, str(len(pool.five_stars)), "五星")
         if category in {CATEGORY_TRAVELER_LIMITED, CATEGORY_DISC_LIMITED}:
-            up_average = self._up_average_pulls(pool)
+            up_average = self._up_average_pulls(pool, self.resource_pack)
             average = "-" if up_average is None else str(up_average)
             average_label = "UP 平均"
         else:
@@ -844,9 +866,8 @@ class StellaSoraApp:
                 tk.Label(tile, image=photo, background=PANEL, borderwidth=0).place(
                     x=2, y=0, width=FIVE_STAR_TILE_IMAGE_SIZE, height=FIVE_STAR_TILE_IMAGE_SIZE
                 )
-                official_pool = OFFICIAL_LIMITED_POOL_INFO.get(pull.gid)
-                if official_pool is not None:
-                    is_up = self._same_item_name(pull.name, official_pool[3])
+                is_up = self._up_result(pull.gid, pull.item_id, self.resource_pack)
+                if is_up is not None:
                     tk.Label(
                         tile,
                         text="UP" if is_up else "歪",
@@ -890,27 +911,28 @@ class StellaSoraApp:
         ).pack()
 
     @classmethod
-    def _up_average_pulls(cls, pool: PoolStats) -> int | None:
+    def _up_average_pulls(cls, pool: PoolStats, pack: ResourcePack = EMPTY_PACK) -> int | None:
         up_count = sum(
             1
             for pull in pool.five_stars
-            if (official_pool := OFFICIAL_LIMITED_POOL_INFO.get(pull.gid)) is not None
-            and cls._same_item_name(pull.name, official_pool[3])
+            if cls._up_result(pull.gid, pull.item_id, pack) is True
         )
         return round(pool.total_pulls / up_count) if up_count else None
 
     @classmethod
-    def _is_up_item(cls, gid: int, item_id: int) -> bool:
-        """Return whether a five-star belongs to the official UP on its banner.
-
-        Standard pools have no single UP target, so their five-stars retain the
-        historical reset behavior. Limited pools reset pity only on the named
-        UP item; an off-banner five-star (歪) leaves pity running.
-        """
+    def _up_result(cls, gid: int, item_id: int, pack: ResourcePack = EMPTY_PACK) -> bool | None:
+        banner = pack.banners.get(gid)
+        if banner is not None:
+            return item_id in banner.up_ids if banner.up_ids else None
         official_pool = OFFICIAL_LIMITED_POOL_INFO.get(gid)
         if official_pool is None:
-            return True
-        return cls._same_item_name(gacha_item_name(item_id), official_pool[3])
+            return None
+        names = TRAVELER_NAMES if gid < 20_000 else DISC_NAMES
+        return cls._same_item_name(names.get(item_id, ""), official_pool[3])
+
+    @classmethod
+    def _is_up_item(cls, gid: int, item_id: int, pack: ResourcePack = EMPTY_PACK) -> bool:
+        return not 10_000 <= gid < 30_000 or cls._up_result(gid, item_id, pack) is True
 
     @staticmethod
     def _darken(color: str) -> str:
@@ -927,8 +949,7 @@ class StellaSoraApp:
     def _avatar_photo(self, item_id: int, kind: str, border_color: str) -> ImageTk.PhotoImage:
         folder = "travelers" if kind == "traveler" else "discs"
         resource_root = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent.parent))
-        external_path = self.output_dir / "assets" / folder / f"{item_id}.png"
-        path = external_path if external_path.exists() else resource_root / "assets" / folder / f"{item_id}.png"
+        path = self.resource_store.avatar_path(self.resource_pack, item_id, kind) or resource_root / "assets" / folder / f"{item_id}.png"
         size = FIVE_STAR_AVATAR_SIZE
         try:
             source = Image.open(path).convert("RGBA")
@@ -956,8 +977,7 @@ class StellaSoraApp:
     ) -> ImageTk.PhotoImage:
         folder = "travelers" if kind == "traveler" else "discs"
         resource_root = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent.parent))
-        external_path = self.output_dir / "assets" / folder / f"{item_id}.png"
-        path = external_path if external_path.exists() else resource_root / "assets" / folder / f"{item_id}.png"
+        path = self.resource_store.avatar_path(self.resource_pack, item_id, kind) or resource_root / "assets" / folder / f"{item_id}.png"
         try:
             source = Image.open(path).convert("RGBA")
             source = ImageOps.fit(source, (size - 4, size - 4), method=Image.Resampling.LANCZOS)
@@ -1017,6 +1037,41 @@ class StellaSoraApp:
         self._apply_snapshot(snapshot)
         self.status_var.set("已加载最近一次本地数据")
         self._set_upload_button_state()
+
+    def _check_resources(self, *, after_capture: bool = False) -> None:
+        if self._resource_checking:
+            return
+        unknown = set()
+        if after_capture and self.snapshot is not None:
+            for group in self.snapshot.gacha:
+                gid = int(group["Gid"])
+                if 10_000 <= gid < 30_000 and gid not in self.resource_pack.banners and gid not in OFFICIAL_LIMITED_POOL_INFO:
+                    unknown.add(("banner", gid))
+                for item in group["Ids"]:
+                    item_id = int(item)
+                    if item_id not in self.resource_pack.items and item_id not in TRAVELER_NAMES and item_id not in DISC_NAMES:
+                        unknown.add(("item", item_id))
+            if not unknown:
+                return
+        now = time.monotonic()
+        if self._last_resource_check is not None:
+            elapsed = now - self._last_resource_check
+            if elapsed < 60 or (elapsed < 1800 and not unknown - self._last_unknown_resources):
+                return
+        self._last_resource_check = now
+        self._last_unknown_resources = frozenset(unknown)
+        self._resource_checking = True
+
+        def work() -> None:
+            pack = None
+            try:
+                pack = self.resource_store.sync()
+            except (OSError, ValueError) as error:
+                logging.getLogger(__name__).debug("Resource sync skipped: %s", error)
+            finally:
+                self.events.put(("resources", pack))
+
+        threading.Thread(target=work, name="stellasora-resources", daemon=True).start()
 
     def refresh(self) -> None:
         if self.busy or self.update_checking or self.uploading:
@@ -1183,6 +1238,14 @@ class StellaSoraApp:
                     self._apply_snapshot(payload)
                     self._finish_busy()
                     self.status_var.set(f"读取完成 · {datetime.now():%H:%M:%S}")
+                    self._check_resources(after_capture=True)
+                elif event == "resources":
+                    self._resource_checking = False
+                    if payload is not None:
+                        self.resource_pack = payload
+                        use_resource_items(payload.items)
+                        if self.snapshot is not None:
+                            self._apply_snapshot(self.snapshot)
                 elif event == "error":
                     self._finish_busy()
                     if isinstance(payload, AccountSafetyError):
@@ -1394,7 +1457,10 @@ class StellaSoraApp:
             if not groups:
                 continue
             pools = build_banner_stats_with_shared_pity(groups)
-            spark_rewards = build_spark_rewards(groups, OFFICIAL_LIMITED_POOL_INFO) if category == CATEGORY_TRAVELER_LIMITED else {}
+            spark_rewards = (
+                build_spark_rewards(groups, OFFICIAL_LIMITED_POOL_INFO, self.resource_pack.banners)
+                if category == CATEGORY_TRAVELER_LIMITED else {}
+            )
             pools_with_five_stars = [pool for pool in pools if pool.five_stars or pool.gid in spark_rewards]
             if not pools_with_five_stars:
                 continue
@@ -1434,8 +1500,11 @@ class StellaSoraApp:
 
     def _add_five_star_banner_card(self, row: int, category: str, pool: PoolStats, *, reward: SparkReward | None = None) -> None:
         color = POOL_COLORS[GACHA_CATEGORY_ORDER.index(category)]
-        official_pool = OFFICIAL_LIMITED_POOL_INFO.get(pool.gid)
-        pool_info = official_pool or SPECIAL_POOL_INFO.get(pool.gid)
+        banner = self.resource_pack.banners.get(pool.gid)
+        pool_info = (
+            (banner.name, banner.starts_at.date().isoformat(), banner.ends_at.date().isoformat())
+            if banner else OFFICIAL_LIMITED_POOL_INFO.get(pool.gid) or SPECIAL_POOL_INFO.get(pool.gid)
+        )
         standard_pool_name = {
             1: "旅人常驻招募",
             2: "秘纹常驻招募",
@@ -1492,8 +1561,8 @@ class StellaSoraApp:
             image_box.grid(row=0, column=0, padx=(0, 10))
             image_box.grid_propagate(False)
             tk.Label(image_box, image=photo, background="#f4f8fb", borderwidth=0).place(x=0, y=0, width=64, height=64)
-            if official_pool is not None:
-                is_up = self._same_item_name(pull.name, official_pool[3])
+            is_up = self._up_result(pull.gid, pull.item_id, self.resource_pack)
+            if is_up is not None:
                 tk.Label(
                     image_box,
                     text="UP" if is_up else "歪",

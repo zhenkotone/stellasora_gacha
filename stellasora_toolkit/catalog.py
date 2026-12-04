@@ -1,6 +1,17 @@
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from .resource_manager import ResourceItem
+
+
+_resource_items: dict[int, ResourceItem] = {}
+
+
+def use_resource_items(items: dict[int, ResourceItem]) -> None:
+    global _resource_items
+    _resource_items = items
 
 
 TRAVELER_NAMES = {
@@ -112,6 +123,8 @@ def is_five_star_item(value: Any) -> bool:
         item_id = int(value)
     except (TypeError, ValueError):
         return False
+    if item_id in _resource_items:
+        return _resource_items[item_id].rarity == 5
     return item_id in FIVE_STAR_ITEMS or item_id >= 161 and item_id < 200 or 214000 <= item_id < 215000
 DISC_NAMES = {
     211001: "朝霭", 211002: "和煦", 211003: "晚霞", 211004: "粉梦", 211005: "孤烟",
@@ -149,6 +162,9 @@ def traveler_name(value: Any) -> str:
         traveler_id = int(value)
     except (TypeError, ValueError):
         return "未知旅人"
+    item = _resource_items.get(traveler_id)
+    if item is not None and item.kind == "traveler":
+        return item.name
     return TRAVELER_NAMES.get(traveler_id, f"旅人 #{traveler_id}")
 
 
@@ -157,6 +173,8 @@ def gacha_item_name(value: Any) -> str:
         item_id = int(value)
     except (TypeError, ValueError):
         return str(value)
+    if item_id in _resource_items:
+        return _resource_items[item_id].name
     if item_id in TRAVELER_NAMES:
         return TRAVELER_NAMES[item_id]
     if item_id in DISC_NAMES:
@@ -173,6 +191,8 @@ def gacha_item_kind(value: Any) -> str:
         item_id = int(value)
     except (TypeError, ValueError):
         return "unknown"
+    if item_id in _resource_items:
+        return _resource_items[item_id].kind
     if item_id in FIVE_STAR_TRAVELERS:
         return "traveler"
     if item_id in FIVE_STAR_DISCS:
